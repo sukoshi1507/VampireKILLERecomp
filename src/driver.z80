@@ -1,0 +1,589 @@
+; Pilote sonore Z80 pour Vampire Killer (MSX2 -> Mega Drive).
+; Le 68000 dépose les 14 registres AY dans MBOX ; tout le reste se passe ici.
+;
+; FM1..3 = voies AY A, B, C ; FM4/FM5 = doublures de A et B ; FM6 = DAC.
+; Les tables (freqtab, patches, levels, samptab, ymsetup) et les échantillons
+; sont ajoutés à la suite par tools/build.py.
+
+        .module driver
+        .area   CODE (ABS)
+
+YM0     = 0x4000                ; statut (lecture) / adresse banc 0
+YD0     = 0x4001
+YM1     = 0x4002
+YD1     = 0x4003
+PSG     = 0x7F11
+MBOX    = 0x1F00                ; 14 registres AY
+FLAG    = 0x1F0E                ; mis à 1 par le 68000
+STACK   = 0x1F00
+
+; champs d'une voie (IX)
+V_PER   = 0                     ; période (2 octets)
+V_VOL   = 2
+V_KEY   = 3
+V_PATCH = 4
+V_CH    = 5
+V_SIZE  = 6
+
+        .org    0
+        di
+        ld      sp,#STACK
+        jp      start
+
+; ------------------------------------------------------------ échantillons
+; À appeler au moins toutes les 400 cycles : sort un octet à chaque
+; débordement du timer A (8878 Hz). Préserve tous les registres.
+pump:
+        push    af
+        ld      a,(YM0)
+        and     #1
+        jr      z,3$
+        push    hl
+1$:     ld      a,(YM0)
+        rlca
+        jr      c,1$
+        ld      a,#0x27         ; acquitte le timer A
+        ld      (YM0),a
+        ld      a,#0x15
+        ld      (YD0),a
+        ld      hl,(dleft)
+        ld      a,h
+        or      l
+        jr      z,2$
+        dec     hl
+        ld      (dleft),hl
+4$:     ld      a,(YM0)
+        rlca
+        jr      c,4$
+        ld      a,#0x2A
+        ld      (YM0),a
+        ld      hl,(dptr)
+        ld      a,(hl)
+        ld      (YD0),a
+        inc     hl
+        ld      (dptr),hl
+2$:     pop     hl
+3$:     pop     af
+        ret
+
+; ------------------------------------------------------------ YM2612
+; C = banc (0/1), D = registre, E = donnée. Détruit A.
+ymw:
+        call    pump
+1$:     ld      a,(YM0)
+        rlca
+        jr      c,1$
+        bit     0,c
+        jr      nz,2$
+        ld      a,d
+        ld      (YM0),a
+        ld      a,e
+        ld      (YD0),a
+        ret
+2$:     ld      a,d
+        ld      (YM1),a
+        ld      a,e
+        ld      (YD1),a
+        ret
+
+; ------------------------------------------------------------ démarrage
+start:
+        ld      hl,#vars
+        ld      de,#vars+1
+        ld      bc,#VARLEN-1
+        ld      (hl),#0
+        ldir
+        ld      a,#1
+        ld      (voices+V_SIZE+V_CH),a
+        ld      a,#2
+        ld      (voices+2*V_SIZE+V_CH),a
+        xor     a
+        ld      (FLAG),a
+
+        ld      hl,#ymsetup
+        ld      b,#YMCOUNT
+1$:     ld      c,(hl)
+        inc     hl
+        ld      d,(hl)
+        inc     hl
+        ld      e,(hl)
+        inc     hl
+        call    ymw
+        djnz    1$
+
+main:
+        call    pump
+        ld      a,(FLAG)
+        or      a
+        jr      z,main
+        xor     a
+        ld      (FLAG),a        ; avant la copie : une réécriture sera revue
+        ld      hl,#MBOX
+        ld      de,#regs
+        ld      bc,#14
+        ldir
+        ld      ix,#voices
+        call    voice
+        ld      ix,#voices+V_SIZE
+        call    voice
+        ld      ix,#voices+2*V_SIZE
+        call    voice
+        call    drums
+        call    noise
+        jr      main
+
+; ------------------------------------------------------------ une voie
+voice:
+        call    pump
+        ld      a,V_CH(ix)
+        add     a,a
+        ld      e,a
+        ld      d,#0
+        ld      hl,#regs
+        add     hl,de
+        ld      e,(hl)
+        inc     hl
+        ld      a,(hl)
+        and     #15
+        ld      d,a
+        or      e
+        jr      nz,1$
+        inc     e
+1$:     ld      (per),de
+
+        ld      a,V_CH(ix)      ; volume
+        ld      e,a
+        ld      d,#0
+        ld      hl,#regs+8
+        add     hl,de
+        ld      a,(hl)
+        bit     4,a             ; enveloppe matérielle : niveau fixe
+        jr      z,2$
+        ld      a,#12
+2$:     and     #15
+        ld      (vol),a
+
+        ld      a,V_CH(ix)      ; son carré coupé ?
+        inc     a
+        ld      b,a
+        ld      a,(regs+7)
+3$:     rrca
+        djnz    3$
+        jr      nc,4$
+        xor     a
+        ld      (vol),a
+4$:     ld      a,V_CH(ix)      ; la grosse caisse passe par le DAC
+        cp      #2
+        jr      nz,5$
+        call    iskick
+        jr      nz,5$
+        xor     a
+        ld      (vol),a
+5$:     ld      a,(vol)
+        or      a
+        jr      nz,sounding
+        ld      V_VOL(ix),#0
+        ld      a,V_KEY(ix)
+        or      a
+        ret     z
+        ld      V_KEY(ix),#0
+        jp      keyoff
+
+sounding:
+        ld      a,V_KEY(ix)
+        or      a
+        jr      z,newnote       ; muette -> nouvelle note
+        ld      a,V_VOL(ix)
+        inc     a
+        ld      b,a
+        ld      a,(vol)
+        ld      c,a
+        ld      a,b
+        cp      c
+        jr      c,newnote       ; remontée de volume -> nouvelle attaque
+        ld      hl,(per)        ; |période - ancienne| > période/32 ?
+        ld      e,V_PER(ix)
+        ld      d,V_PER+1(ix)
+        or      a
+        sbc     hl,de
+        jr      nc,1$
+        ex      de,hl
+        ld      hl,#0
+        or      a
+        sbc     hl,de
+1$:     ex      de,hl           ; DE = écart
+        ld      hl,(per)
+        ld      b,#5
+2$:     srl     h
+        rr      l
+        djnz    2$
+        or      a
+        sbc     hl,de
+        jr      c,newnote
+
+; note tenue : ne réécrire que ce qui change
+        ld      hl,(per)
+        ld      e,V_PER(ix)
+        ld      d,V_PER+1(ix)
+        or      a
+        sbc     hl,de
+        call    nz,pitch
+        ld      a,(vol)
+        cp      V_VOL(ix)
+        call    nz,volume
+        ret
+
+newnote:
+        ld      a,V_KEY(ix)
+        or      a
+        call    nz,keyoff
+        ld      hl,(per)        ; période >= 600 : instrument de basse
+        ld      de,#600
+        or      a
+        sbc     hl,de
+        ld      b,#3
+        jr      nc,1$
+        ld      b,#1            ; lead
+        ld      a,V_CH(ix)
+        cp      #1
+        jr      nz,1$
+        ld      b,#2            ; accompagnement
+1$:     ld      a,b
+        cp      V_PATCH(ix)
+        jr      z,2$
+        ld      V_PATCH(ix),a
+        call    loadpatch
+2$:     call    pitch
+        call    volume
+        ld      V_KEY(ix),#1
+        ld      b,#0xF0
+        jr      keyreg
+
+; ------------------------------------------------------------ notes
+keyoff:
+        ld      b,#0
+keyreg:
+        ld      c,#0
+        ld      d,#0x28
+        ld      a,V_CH(ix)
+        or      b
+        ld      e,a
+        call    ymw
+        ld      a,V_CH(ix)
+        cp      #2
+        ret     z
+        add     a,#4            ; codes 4 et 5 = FM4 et FM5
+        or      b
+        ld      e,a
+        jp      ymw
+
+; période AY -> bloc|fnum : on ramène la période dans [1024,2048[
+pitch:
+        ld      hl,(per)
+        ld      V_PER(ix),l
+        ld      V_PER+1(ix),h
+        ld      b,#2            ; bloc
+1$:     ld      a,h
+        cp      #8
+        jr      c,2$
+        srl     h
+        rr      l
+        dec     b
+        jr      1$
+2$:     cp      #4
+        jr      nc,3$
+        add     hl,hl
+        inc     b
+        jr      1$
+3$:     ld      a,b
+        cp      #8
+        jr      c,4$
+        ld      b,#7
+4$:     ld      de,#-1024
+        add     hl,de
+        res     0,l             ; table de 512 mots : index = (p-1024)/2
+        ld      de,#freqtab
+        add     hl,de
+        ld      e,(hl)
+        inc     hl
+        ld      a,b
+        add     a,a
+        add     a,a
+        add     a,a
+        or      (hl)
+        ld      h,a
+        ld      l,e             ; HL = bloc<<11 | fnum
+        ld      (freq),hl
+        ld      c,#0
+        call    setfreq
+        ld      a,V_CH(ix)
+        cp      #2
+        ret     z
+        ld      hl,(freq)       ; doublure légèrement désaccordée
+        inc     hl
+        inc     hl
+        inc     hl
+        ld      (freq),hl
+        ld      c,#1
+setfreq:
+        ld      a,#0xA4
+        add     a,V_CH(ix)
+        ld      d,a
+        ld      a,(freq+1)
+        ld      e,a
+        call    ymw
+        ld      a,#0xA0
+        add     a,V_CH(ix)
+        ld      d,a
+        ld      a,(freq)
+        ld      e,a
+        jp      ymw
+
+; TL des porteuses (opérateurs 2 et 4) : un cran AY = 3 dB = 4 pas de TL
+volume:
+        ld      a,(vol)
+        ld      V_VOL(ix),a
+        ld      b,a
+        ld      a,#15
+        sub     b
+        add     a,a
+        add     a,a
+        ld      b,a
+        ld      a,V_PATCH(ix)
+        ld      e,a
+        ld      d,#0
+        ld      hl,#levels-1
+        add     hl,de
+        ld      a,(hl)
+        add     a,b
+        ld      b,a
+        ld      c,#0
+        call    carriers
+        ld      a,V_CH(ix)
+        cp      #2
+        ret     z
+        ld      a,b             ; doublure en retrait
+        add     a,#9
+        ld      b,a
+        ld      c,#1
+carriers:
+        ld      e,b
+        ld      a,#0x48
+        add     a,V_CH(ix)
+        ld      d,a
+        call    ymw
+        ld      a,#0x4C
+        add     a,V_CH(ix)
+        ld      d,a
+        jp      ymw
+
+; instrument A (1..3) sur la voie et sa doublure
+loadpatch:
+        ld      hl,#patches
+        ld      de,#PATCHLEN
+1$:     dec     a
+        jr      z,2$
+        add     hl,de
+        jr      1$
+2$:     ld      c,#0
+        push    hl
+        call    3$
+        pop     hl
+        ld      a,V_CH(ix)
+        cp      #2
+        ret     z
+        ld      c,#1
+3$:     ld      b,#PATCHLEN/2
+4$:     ld      a,(hl)
+        add     a,V_CH(ix)
+        ld      d,a
+        inc     hl
+        ld      e,(hl)
+        inc     hl
+        call    ymw
+        djnz    4$
+        ret
+
+; ------------------------------------------------------------ percussions
+; Z si la voie C porte la grosse caisse : carré 512, registre bruit 10
+iskick:
+        ld      hl,(regs+4)
+        ld      de,#-512
+        add     hl,de
+        ld      a,h
+        or      l
+        ret     nz
+        ld      a,(regs+6)
+        and     #31
+        cp      #10
+        ret
+
+; Signatures sur la voie C : charleston (bruit seul, période 0), caisse
+; claire (bruit seul, période 10), grosse caisse (voir iskick).
+drums:
+        call    pump
+        ld      a,(regs+10)
+        and     #15
+        ld      (vol),a
+        ld      b,#0            ; 0 rien, 1 grosse caisse, 2 claire, 3 charleston
+        ld      a,(regs+7)
+        bit     5,a
+        jr      nz,2$
+        bit     2,a
+        jr      z,4$            ; carré + bruit : pas la batterie
+        ld      a,(regs+6)
+        and     #31
+        ld      b,#3
+        jr      z,4$
+        ld      b,#2
+        cp      #10
+        jr      z,4$
+        ld      b,#0
+        jr      4$
+2$:     bit     2,a
+        jr      nz,4$
+        call    iskick
+        jr      nz,4$
+        ld      b,#1
+4$:     ld      a,b
+        or      a
+        jr      nz,6$
+        call    drumlike        ; autre son sur C : la frappe est finie
+        jr      z,9$
+        xor     a
+        ld      (tail),a
+        jr      9$
+6$:     ld      a,(vol)
+        cp      #12
+        jr      c,9$
+        ld      a,(dkind)
+        cp      b
+        jr      nz,5$
+        ld      a,(vol)
+        ld      c,a
+        ld      a,(dvol)
+        cp      c
+        jr      nc,9$
+5$:     ld      a,b
+        dec     a
+        add     a,a
+        add     a,a
+        ld      e,a
+        ld      d,#0
+        ld      hl,#samptab
+        add     hl,de
+        ld      de,#dptr        ; dptr puis dleft sont contigus
+        push    bc
+        ld      bc,#4
+        ldir
+        pop     bc
+        ld      a,#1
+        ld      (tail),a
+9$:     ld      a,b
+        ld      (dkind),a
+        ld      a,(vol)
+        ld      (dvol),a
+        ret
+
+; Z si la voie C porte un bruit seul aux périodes de la batterie (0, 10, 16)
+drumlike:
+        ld      a,(regs+7)
+        and     #0x24
+        cp      #0x04           ; carré coupé, bruit actif
+        ret     nz
+        ld      a,(regs+6)
+        and     #31
+        ret     z
+        cp      #10
+        ret     z
+        cp      #16
+        ret
+
+; ------------------------------------------------------------ bruit PSG
+; Volume le plus fort des voies bruitées, hors batterie déjà jouée au DAC.
+noise:
+        call    pump
+        ld      d,#0            ; volume retenu
+        ld      a,(regs+7)
+        ld      e,a
+        bit     3,e
+        jr      nz,1$
+        ld      a,(regs+8)
+        call    louder
+1$:     bit     4,e
+        jr      nz,2$
+        ld      a,(regs+9)
+        call    louder
+2$:     bit     5,e
+        jr      nz,4$
+        call    drumlike
+        jr      nz,3$
+        ld      a,(tail)        ; frappe ou queue de frappe déjà au DAC
+        or      a
+        jr      nz,4$
+3$:     ld      a,(regs+10)
+        call    louder
+
+4$:     ld      a,(regs+6)
+        and     #31
+        ld      b,#0xE4
+        cp      #6
+        jr      c,5$
+        inc     b
+        cp      #18
+        jr      c,5$
+        inc     b
+5$:     ld      a,(pnoise)
+        cp      b
+        jr      z,6$
+        ld      a,b
+        ld      (pnoise),a
+        ld      (PSG),a
+6$:     ld      a,#15           ; atténuation SN = (15-v) * 3 dB / 2 dB
+        sub     d
+        ld      b,a
+        srl     a
+        add     a,b
+        cp      #16
+        jr      c,7$
+        ld      a,#15
+7$:     inc     d
+        dec     d
+        jr      nz,8$
+        ld      a,#15
+8$:     or      #0xF0
+        ld      b,a
+        ld      a,(pvol)
+        cp      b
+        ret     z
+        ld      a,b
+        ld      (pvol),a
+        ld      (PSG),a
+        ret
+
+; A = registre de volume ; D = max(D, volume)
+louder:
+        bit     4,a
+        jr      z,1$
+        ld      a,#12
+1$:     and     #15
+        cp      d
+        ret     c
+        ld      d,a
+        ret
+
+; ------------------------------------------------------------ variables
+vars:
+dptr:   .ds     2               ; échantillon en cours
+dleft:  .ds     2               ; octets restants (suit dptr)
+regs:   .ds     14
+per:    .ds     2
+freq:   .ds     2
+vol:    .ds     1
+dkind:  .ds     1
+dvol:   .ds     1
+pnoise: .ds     1
+pvol:   .ds     1
+tail:   .ds     1
+voices: .ds     3*V_SIZE
+VARLEN  = . - vars

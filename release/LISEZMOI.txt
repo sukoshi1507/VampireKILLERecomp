@@ -1,0 +1,32 @@
+Vampire Killer - MSX2 vers Mega Drive, édition FM
+==================================================
+
+Appliquer VampireKiller_MD_FM_5Customs.bps (avec Flips, par exemple) à la ROM MSX2 :
+Akumajyo Drakyula. Vampire Killer (1986)(Konami)(JP)[RC-744].rom
+
+Crédits
+  Jeu original : Konami
+  Portage MSX2 vers Mega Drive, Son FM, menu, god mode, choix du niveau : 5Customs
+
+Menu de démarrage
+  Haut / Bas      : son FM ou PSG d'origine
+  Gauche / Droite : niveau de départ (00 à 18), prévu à l'origine pour
+                    コナミのゲームを10倍楽しむカートリッジ
+  Haut Haut Bas Bas Gauche Droite Gauche Droite B A : god mode
+  Start           : jouer
+
+Testé en émulation seulement, pas sur console réelle.
+
+ROM MSX2 de départ
+  Taille  : 131072 octets
+  CRC32   : 5953D084
+  SHA-256 : 99eabaaeb2b6c02220e131043d5a6401d0d8c5f413d89204547adcc04d65e7e2
+
+ROM Mega Drive obtenue
+  Taille  : 4194304 octets
+  CRC32   : 32DC1ACB
+  SHA-256 : 3781ad7660a3b1152a7557c41621aee4fd4cf1c27f8dcc764016a23cd076eb1f
+
+Patch
+  Taille  : 718245 octets
+  SHA-256 : 5f4d52804ce73df8d932f75a0838838c062078808917b1299ebe5a6be238fef4

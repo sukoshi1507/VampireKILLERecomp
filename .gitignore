@@ -1,0 +1,7 @@
+# ROM de Konami
+*.rom
+*.zip
+
+# Fichiers generes
+build/
+__pycache__/
